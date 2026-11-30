@@ -256,6 +256,40 @@ test("disabling releases locally blocked posts without classifying", async () =>
   assertReleased(f.posts[0]);
 });
 
+test("disabling removes a copied badge from a card blocked on its first scan", async () => {
+  const f = fixture({ count: 2, settings: { localBlockedHandles: ["@user0"] } });
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  const blocked = f.posts[0];
+  const other = f.posts[1];
+  assert.equal(blocked.classList.contains("jevlens-collapsed"), true);
+  assert.equal(f.messages.length, 1);
+  const copied = cloneCard(other.querySelector(".jevlens-analysis"));
+  assert.equal(copied.dataset.state, "high");
+  blocked.append(copied);
+  f.change({ enabled: false });
+  await f.scan();
+  assert.equal(blocked.isConnected, true);
+  assertReleased(blocked);
+});
+
+test("a one-character caption on a reused blocked card stays collapsed", async () => {
+  const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
+  const post = f.posts[0];
+  const link = element("a", { href: "/user0/status/111" });
+  post.append(link);
+  await f.scan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  post.querySelector('[data-testid="tweetText"]').textContent = "?";
+  link.setAttribute("href", "/user0/status/222");
+  await f.rescan();
+  await f.rescan();
+  await f.rescan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  assert.equal(f.messages.length, 0);
+});
+
 test("blocking from the reveal button stays in the feed when JevLens is disabled", async () => {
   const f = fixture();
   await f.scan();
@@ -599,6 +633,40 @@ test("a site-hidden direct child stays out of CLASSIFY after JevLens collapses t
   assert.equal(f.messages[0].features.text.includes("Site stylesheet"), false);
 });
 
+test("a lazy image keeps a manual reveal when collapse changes its box", async () => {
+  const f = fixture();
+  const post = f.posts[0];
+  const img = element("img", { src: "https://cdn.example/lazy.jpg", alt: "photo" });
+  img.src = "https://cdn.example/lazy.jpg";
+  img.naturalWidth = 0;
+  img.naturalHeight = 0;
+  img.getBoundingClientRect = () => {
+    let collapsed = false;
+    let suspended = false;
+    for (let node = img; node; node = node.parentElement) {
+      if (node.classList?.contains("jevlens-collapsed")) collapsed = true;
+      if (node.classList?.contains("jevlens-suspend-collapse")) suspended = true;
+    }
+    if (collapsed && !suspended) return { width: 0, height: 0 };
+    return { width: 300, height: 200 };
+  };
+  post.append(img);
+  await f.scan();
+  assert.equal(f.messages[0].features.images[0].width, 300);
+  assert.equal(f.messages[0].features.images[0].height, 200);
+  f.reply(0, 0.95);
+  await settle();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  const key = post.dataset.jevlensKey;
+  await f.rescan();
+  revealPost(post);
+  await f.rescan();
+  assert.equal(post.dataset.jevlensKey, key);
+  assert.equal(post.dataset.jevlensReveal, key);
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
+  assert.equal(f.messages.length, 1);
+});
+
 test("resizing a video poster across the 140px cutoff keeps a manual reveal", async () => {
   const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
   const post = f.posts[0];
@@ -824,6 +892,32 @@ test("a replaced collapsed body keeps a reveal button when reclassification fail
   await settle();
   assert.equal(post.dataset.jevlensDone, "error");
   assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  await f.rescan();
+  assert.equal(f.messages.length, 2);
+  const show = post.querySelector(":scope > .jevlens-reveal")?.querySelector("button");
+  assert.equal(typeof show?.onclick, "function");
+  show.onclick();
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
+});
+
+test("a missing reveal button is restored after a failed reclassification", async () => {
+  const f = fixture();
+  const post = f.posts[0];
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  const column = post.querySelector('[data-testid="tweetText"]').parentElement;
+  const fresh = cloneCard(column);
+  fresh.querySelectorAll(".jevlens-analysis").forEach(node => node.remove());
+  post.insertBefore(fresh, column);
+  column.remove();
+  await f.rescan();
+  f.messages.at(-1).callback({ ok: false, error: "classifier failed" });
+  await settle();
+  assert.equal(post.dataset.jevlensDone, "error");
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  post.querySelector(":scope > .jevlens-reveal").remove();
+  await f.rescan();
   await f.rescan();
   assert.equal(f.messages.length, 2);
   const show = post.querySelector(":scope > .jevlens-reveal")?.querySelector("button");

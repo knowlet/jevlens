@@ -296,13 +296,15 @@ function browserExited(child) {
   return child.exitCode != null || child.signalCode != null;
 }
 
+function screenshotSize(shot) {
+  try { return statSync(shot).size; } catch { return -1; }
+}
+
 async function waitForScreenshot(child, shot) {
   const deadline = Date.now() + 20000;
   let lastSize = -1;
-  while (Date.now() < deadline) {
-    if (browserExited(child)) break;
-    let size = -1;
-    try { size = statSync(shot).size; } catch { size = -1; }
+  while (Date.now() < deadline && !browserExited(child)) {
+    const size = screenshotSize(shot);
     if (size > 1000 && size === lastSize) break;
     lastSize = size;
     if (browserExited(child)) break;
@@ -318,6 +320,10 @@ async function waitForScreenshot(child, shot) {
       child.once("exit", onExit);
     });
   }
+  // The file can be completed after the last poll, in the same moment the browser
+  // exits and wakes this loop. Read that final size before deciding it is missing.
+  const finalSize = screenshotSize(shot);
+  if (finalSize > lastSize) lastSize = finalSize;
   stopChrome(child);
   if (lastSize < 1000) {
     const detail = String(child.stderrText || "").trim();

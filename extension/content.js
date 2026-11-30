@@ -305,14 +305,10 @@
   }
 
   function featureKey(features) {
-    // Video layout size changes as metadata arrives. It is not a different post, so it must not
-    // retire a manual reveal. Still images keep their size because a different box can be a different image.
+    // Layout size is not a different post. A collapsed card can measure a lazy image as 0×0
+    // and the same image as its real box once Show opens it. Identity is the URL.
     // The status id distinguishes two posts that share a card, author, and text.
-    const media = (features.images || []).map(img => (
-      img?.kind === "video_poster"
-        ? [img.url || "", img.alt || ""]
-        : [img.url || "", img.alt || "", img.width || 0, img.height || 0]
-    ));
+    const media = (features.images || []).map(img => [img?.url || "", img?.alt || ""]);
     return simpleHash([
       features.platform || "",
       features.handle || "",
@@ -361,6 +357,12 @@
   }
 
   function extractMedia(root, ownsNode) {
+    // Collapse hides the post, so a lazy image's box can be 0×0 until Show. Measure the
+    // size the reader sees, or the 140px icon filter drops and restores the same picture.
+    return withCollapseSuspended(() => collectMedia(root, ownsNode));
+  }
+
+  function collectMedia(root, ownsNode) {
     if (!root) return [];
     const out = [];
     const seen = new Set();
@@ -832,6 +834,7 @@
   }
 
   function applyLocalBlock(el, features, key) {
+    postId(el);
     const revealed = el.dataset.jevlensReveal === key;
     clearPost(el);
     if (!revealed) {
@@ -851,6 +854,9 @@
       retireCard(el);
       initializedCards.add(el);
     }
+    // Cleanup matches the nearest card that owns a row. A local block used to return
+    // before this marker existed, so a copied badge on that card survived disabling.
+    postId(el);
     rememberPost(el);
     const currentMount = cardMounts.get(el);
     if (currentMount && !mountIsLive(el, currentMount)) {
@@ -873,10 +879,9 @@
     }
     // A reveal is not classification. Done stays whatever the last real decision set, so a stale
     // 顯示 click cannot mark an unblocked card finished.
-    if (el.dataset.jevlensKey === key && el.dataset.jevlensDone === "1"
-      && el.classList.contains("jevlens-collapsed") && !revealIsLive(el)) {
-      // A local block has no analysis row, so the missing-row path above does not run.
-      // The site can still remove the banner while the collapse class stays.
+    // Repair before every settled return. A failed reclassification stores "error", and a
+    // later removal of the banner must not wait for done to be "1".
+    if (el.dataset.jevlensKey === key && el.classList.contains("jevlens-collapsed") && !revealIsLive(el)) {
       restoreCollapseBanner(el, features.handle);
     }
     if (el.dataset.jevlensKey === key && ["1", "error"].includes(el.dataset.jevlensDone)) return;
@@ -917,6 +922,13 @@
     const targets = targetElements();
     stats.discovered = 0;
     for (const { el, features, ownsNode } of targets) {
+      // A blocked author stays blocked even when the reused card's caption is too
+      // short to classify. Retiring it here would drop the collapse and never put it back.
+      if (handleIsBlocked(features.handle, s)) {
+        stats.discovered++;
+        enqueue(el, features, ownsNode, s);
+        continue;
+      }
       if (features.text.length < 2) {
         // Site reuse can leave a card too short to analyze while it still
         // has pending work or carries a copied decision from another card.
