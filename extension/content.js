@@ -61,7 +61,10 @@
     visitPosts(el => {
       el.dataset.jevlensDone = "0";
       delete el.dataset.jevlensReveal;
+      // The reveal button's generation is now stale. Drop the collapse it controlled so a
+      // later classifier error cannot leave a button that no longer opens the card.
       if (disabled) clearPost(el);
+      else releasePostState(el);
     });
     if (disabled) updateHud();
     scheduleScan(0);
@@ -144,13 +147,11 @@
     if (node.hidden || node.getAttribute?.("hidden") != null) return true;
     const declared = inlineVisibility(node.getAttribute?.("style"));
     let display = "";
-    let visibility = "";
     let sawComputed = false;
     try {
       const style = globalThis.getComputedStyle?.(node);
       if (style && (style.display || style.visibility)) {
         display = String(style.display || "");
-        visibility = String(style.visibility || "");
         sawComputed = true;
       }
     } catch {
@@ -158,12 +159,30 @@
     }
     // `display:none; display:block` and `--menu-display:none` are visible. Trust computed style,
     // and only parse inline CSS when the browser cannot provide it.
-    if (!sawComputed) {
-      display = declared.display;
-      visibility = declared.visibility;
-    }
-    if (visibility === "hidden" || visibility === "collapse") return true;
+    if (!sawComputed) display = declared.display;
+    // visibility is not decided here. A descendant may set visibility:visible again, so only
+    // display:none removes a subtree. Used visibility is read on each text node.
     return display === "none";
+  }
+
+  function effectiveVisibility(element) {
+    if (!element) return "visible";
+    try {
+      const style = globalThis.getComputedStyle?.(element);
+      if (style && style.visibility) return String(style.visibility);
+    } catch {
+      /* Fall back to the nearest specified inline visibility. */
+    }
+    for (let current = element; current; current = current.parentElement) {
+      const specified = inlineVisibility(current.getAttribute?.("style")).visibility;
+      if (specified) return specified;
+    }
+    return "visible";
+  }
+
+  function visibilityHides(element) {
+    const visibility = effectiveVisibility(element);
+    return visibility === "hidden" || visibility === "collapse";
   }
 
   function inlineVisibility(styleText) {
@@ -180,8 +199,8 @@
     return { display, visibility };
   }
 
-  // text() is also called on a [dir=auto] node directly. Hiding is often on a wrapper, not on
-  // that span, so the check has to walk ancestors. Collapse is suspended before this runs.
+  // text() is also called on a [dir=auto] node directly. display:none on a wrapper hides that
+  // span, so the check walks ancestors. visibility does not: a child can override it.
   function concealed(node) {
     for (let current = node; current; current = current.parentElement) {
       if (extensionChrome(current) || pageHidden(current)) return true;
@@ -204,7 +223,9 @@
     const walk = node => {
       if (!node || concealed(node)) return;
       if (node.nodeType === 3) {
-        chunks.push(node.nodeValue || "");
+        // Visibility is inherited, but a child can set visibility:visible. Decide at the
+        // text node's parent instead of dropping the whole hidden wrapper.
+        if (!visibilityHides(node.parentElement)) chunks.push(node.nodeValue || "");
         return;
       }
       if (node.nodeType && node.nodeType !== 1) return;
@@ -212,11 +233,15 @@
       const tag = String(node.tagName || "").toUpperCase();
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG" || tag === "TEMPLATE") return;
       if (tag === "BR") {
-        chunks.push("\n");
+        if (!visibilityHides(node)) chunks.push("\n");
         return;
       }
+      // A block that follows inline text is a line break in the browser. Mark both sides
+      // so "Buy<div>now</div>" does not become "Buynow".
+      const block = blocks.has(tag);
+      if (block) chunks.push("\n");
       for (const child of node.childNodes || []) walk(child);
-      if (blocks.has(tag)) chunks.push("\n");
+      if (block) chunks.push("\n");
     };
     walk(el);
     return chunks.join("").replace(/\s+/g, " ").trim();
@@ -746,6 +771,16 @@
     }
   }
 
+  function revealIsLive(el) {
+    const banner = el.querySelector(":scope > .jevlens-reveal");
+    if (!banner) return false;
+    for (const button of banner.querySelectorAll("button")) {
+      if (button.textContent !== "顯示") continue;
+      return button.dataset.jevlensGeneration === String(settingsGeneration) && typeof button.onclick === "function";
+    }
+    return false;
+  }
+
   function enqueue(el, features, ownsNode) {
     const key = featureKey(features);
     if (!initializedCards.has(el)) {
@@ -773,6 +808,16 @@
     }
     // A reveal is not classification. Done stays whatever the last real decision set, so a stale
     // 顯示 click cannot mark an unblocked card finished.
+    if (el.dataset.jevlensKey === key && el.dataset.jevlensDone === "1"
+      && el.classList.contains("jevlens-collapsed") && !revealIsLive(el)) {
+      // The site replaced the card body and took the banner with it. The collapse class
+      // would otherwise stay, with no working 顯示 button, because this key is already settled.
+      const reason = el.dataset.jevlensCollapse || "";
+      el.classList.remove("jevlens-collapsed");
+      el.querySelectorAll(":scope > .jevlens-reveal").forEach(node => node.remove());
+      delete el.dataset.jevlensCollapse;
+      collapse(el, reason, features.handle);
+    }
     if (el.dataset.jevlensKey === key && ["1", "error"].includes(el.dataset.jevlensDone)) return;
     if (el.dataset.jevlensKey === key && pendingWork.has(el)) return;
 

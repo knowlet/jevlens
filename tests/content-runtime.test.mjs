@@ -14,7 +14,7 @@ function element(tag, attributes = {}, value = "") {
     className: "", ownText: value,
     get childNodes() {
       const nodes = [];
-      if (this.ownText) nodes.push({ nodeType: 3, nodeValue: this.ownText, textContent: this.ownText });
+      if (this.ownText) nodes.push({ nodeType: 3, nodeValue: this.ownText, textContent: this.ownText, parentElement: this });
       nodes.push(...this.children);
       return nodes;
     },
@@ -130,13 +130,34 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
       if (node?.getAttribute?.("data-no-computed") != null) return {};
       let display = "";
       let visibility = "";
+      let specifiedVisibility = false;
       for (const decl of style.split(";")) {
         const splitAt = decl.indexOf(":");
         if (splitAt < 0) continue;
         const prop = decl.slice(0, splitAt).trim().toLowerCase();
         const value = decl.slice(splitAt + 1).trim().toLowerCase().split(/\s+/)[0] || "";
         if (prop === "display") display = value;
-        else if (prop === "visibility") visibility = value;
+        else if (prop === "visibility") {
+          visibility = value;
+          specifiedVisibility = true;
+        }
+      }
+      if (!specifiedVisibility) {
+        for (let current = node?.parentElement; current; current = current.parentElement) {
+          const inherited = String(current.getAttribute?.("style") || "");
+          let found = "";
+          for (const decl of inherited.split(";")) {
+            const splitAt = decl.indexOf(":");
+            if (splitAt < 0) continue;
+            const prop = decl.slice(0, splitAt).trim().toLowerCase();
+            if (prop !== "visibility") continue;
+            found = decl.slice(splitAt + 1).trim().toLowerCase().split(/\s+/)[0] || "";
+          }
+          if (found) {
+            visibility = found;
+            break;
+          }
+        }
       }
       // A site stylesheet, not an inline style. It stays hidden when JevLens suspends its own rule.
       if (node?.classList?.contains("site-hidden")) {
@@ -664,6 +685,67 @@ test("later display values and custom properties stay visible", async () => {
   await hidden.scan();
   assert.equal(hidden.messages[0].features.text.includes("really hidden phrase"), false);
   assert.match(hidden.messages[0].features.text, /Synthetic post 0/);
+});
+
+test("a visibility:visible span inside a visibility:hidden wrapper is classified", async () => {
+  const f = fixture();
+  const tweet = f.posts[0].querySelector('[data-testid="tweetText"]');
+  tweet.textContent = "";
+  const wrap = element("span", { style: "visibility:hidden" });
+  wrap.append(element("span", { style: "visibility:visible" }, "Visible sentence inside a hidden wrapper"));
+  tweet.append(wrap);
+  await f.scan();
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].features.text, /Visible sentence inside a hidden wrapper/);
+});
+
+test("a block following inline text keeps the word break", async () => {
+  const f = fixture();
+  const tweet = f.posts[0].querySelector('[data-testid="tweetText"]');
+  tweet.textContent = "Buy";
+  tweet.append(element("div", {}, "now"));
+  await f.scan();
+  assert.match(f.messages[0].features.text, /Buy now/);
+  assert.equal(f.messages[0].features.text.includes("Buynow"), false);
+});
+
+test("a classifier error after a settings change does not trap a collapsed card", async () => {
+  const f = fixture();
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  const post = f.posts[0];
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  f.change({ threshold: 0.99 });
+  await f.scan();
+  f.messages.at(-1).callback({ ok: false, error: "classifier failed" });
+  await settle();
+  const show = post.querySelector(":scope > .jevlens-reveal button");
+  if (post.classList.contains("jevlens-collapsed")) show.onclick();
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
+  await f.rescan();
+  await f.rescan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
+});
+
+test("a replaced local-block body gets its reveal button back", async () => {
+  const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
+  await f.scan();
+  const post = f.posts[0];
+  assert.ok(post.querySelector(":scope > .jevlens-reveal"));
+  const column = element("div");
+  column.append(element("span", { "data-testid": "User-Name" }, "@user0"));
+  column.append(element("div", { "data-testid": "tweetText" }, "Synthetic post 0"));
+  post.replaceChildren(column);
+  assert.equal(post.querySelector(".jevlens-reveal"), null);
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  await f.rescan();
+  await f.rescan();
+  const show = post.querySelector(":scope > .jevlens-reveal")?.querySelector("button");
+  assert.equal(typeof show?.onclick, "function");
+  show.onclick();
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
+  assert.equal(f.messages.length, 0);
 });
 
 test("hidden text is not sent to the classifier", async () => {
