@@ -266,7 +266,9 @@ const page = path.join(workdir, "layout-check.html");
 writeFileSync(page, html);
 
 const chromeArgs = [
-  "--headless=old",
+  // Chrome 132 removed the old headless binary. --headless=old is rejected and never writes
+  // a screenshot. The new headless mode is the one this script can drive.
+  "--headless=new",
   "--disable-gpu",
   "--no-sandbox",
   "--disable-dev-shm-usage",
@@ -280,11 +282,48 @@ const chromeArgs = [
 // the browser process stays up on a DevTools port after the page is done. Stop the process group
 // once the output is complete instead of waiting for that exit.
 function stopChrome(child) {
-  try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+  try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
 }
 
 function launchChrome(args) {
-  return spawn(chrome, [...chromeArgs, ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(chrome, [...chromeArgs, ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  child.stderrText = "";
+  child.stderr.on("data", chunk => { child.stderrText += chunk; });
+  return child;
+}
+
+function browserExited(child) {
+  return child.exitCode != null || child.signalCode != null;
+}
+
+async function waitForScreenshot(child, shot) {
+  const deadline = Date.now() + 20000;
+  let lastSize = -1;
+  while (Date.now() < deadline) {
+    if (browserExited(child)) break;
+    let size = -1;
+    try { size = statSync(shot).size; } catch { size = -1; }
+    if (size > 1000 && size === lastSize) break;
+    lastSize = size;
+    if (browserExited(child)) break;
+    await new Promise(resolve => {
+      const timer = setTimeout(() => {
+        child.off("exit", onExit);
+        resolve();
+      }, 200);
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      child.once("exit", onExit);
+    });
+  }
+  stopChrome(child);
+  if (lastSize < 1000) {
+    const detail = String(child.stderrText || "").trim();
+    console.error(detail || `layout-check: screenshot was not written (browser exit ${child.exitCode})`);
+    process.exit(2);
+  }
 }
 
 const shotPlan = layoutShotPlan(workdir);
@@ -294,20 +333,7 @@ const shotProc = launchChrome([
   `--screenshot=${shot}`,
   `file://${page}`
 ]);
-const shotDeadline = Date.now() + 20000;
-let lastSize = -1;
-while (Date.now() < shotDeadline) {
-  await new Promise(resolve => setTimeout(resolve, 200));
-  let size = -1;
-  try { size = statSync(shot).size; } catch { size = -1; }
-  if (size > 1000 && size === lastSize) break;
-  lastSize = size;
-}
-stopChrome(shotProc);
-if (lastSize < 1000) {
-  console.error("layout-check: screenshot was not written");
-  process.exit(2);
-}
+await waitForScreenshot(shotProc, shot);
 
 const domProc = launchChrome([
   `--user-data-dir=${path.join(workdir, "profile")}`,

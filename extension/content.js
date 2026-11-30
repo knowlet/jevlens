@@ -53,18 +53,22 @@
 
     settingsGeneration++;
     const disabled = areaName === "sync" && changes.enabled?.newValue === false;
+    const nextBlocked = Object.prototype.hasOwnProperty.call(changes, "localBlockedHandles")
+      ? changes.localBlockedHandles.newValue || []
+      : settingsCache?.localBlockedHandles;
     settingsCache = disabled ? { enabled: false } : null;
     queue.length = 0;
     pendingWork = new WeakMap();
     // A settings change is a new decision. A manual reveal does not survive it, including on a
-    // card that is currently detached.
+    // card that is currently detached. A local block whose handle is still blocked stays
+    // collapsed; releasing it here would show the post until a classifier slot opened.
     visitPosts(el => {
       el.dataset.jevlensDone = "0";
       delete el.dataset.jevlensReveal;
       // The reveal button's generation is now stale. Drop the collapse it controlled so a
       // later classifier error cannot leave a button that no longer opens the card.
       if (disabled) clearPost(el);
-      else releasePostState(el);
+      else if (!localBlockStillApplies(el, nextBlocked)) releasePostState(el);
     });
     if (disabled) updateHud();
     scheduleScan(0);
@@ -147,11 +151,13 @@
     if (node.hidden || node.getAttribute?.("hidden") != null) return true;
     const declared = inlineVisibility(node.getAttribute?.("style"));
     let display = "";
+    let contentVisibility = "";
     let sawComputed = false;
     try {
       const style = globalThis.getComputedStyle?.(node);
-      if (style && (style.display || style.visibility)) {
+      if (style && (style.display || style.visibility || style.contentVisibility)) {
         display = String(style.display || "");
+        contentVisibility = String(style.contentVisibility || "").trim().toLowerCase();
         sawComputed = true;
       }
     } catch {
@@ -159,9 +165,15 @@
     }
     // `display:none; display:block` and `--menu-display:none` are visible. Trust computed style,
     // and only parse inline CSS when the browser cannot provide it.
-    if (!sawComputed) display = declared.display;
+    if (!sawComputed) {
+      display = declared.display;
+      contentVisibility = declared.contentVisibility;
+    }
     // visibility is not decided here. A descendant may set visibility:visible again, so only
-    // display:none removes a subtree. Used visibility is read on each text node.
+    // display:none removes a subtree. content-visibility:hidden skips rendering of the whole
+    // subtree even when display and visibility still say it is shown.
+    // https://www.w3.org/TR/css-contain-2/#cv-notes
+    if (contentVisibility === "hidden") return true;
     return display === "none";
   }
 
@@ -188,6 +200,7 @@
   function inlineVisibility(styleText) {
     let display = "";
     let visibility = "";
+    let contentVisibility = "";
     for (const decl of String(styleText || "").split(";")) {
       const splitAt = decl.indexOf(":");
       if (splitAt < 0) continue;
@@ -195,8 +208,21 @@
       const value = decl.slice(splitAt + 1).trim().toLowerCase().split(/\s+/)[0] || "";
       if (prop === "display") display = value;
       else if (prop === "visibility") visibility = value;
+      else if (prop === "content-visibility") contentVisibility = value;
     }
-    return { display, visibility };
+    return { display, visibility, contentVisibility };
+  }
+
+  function localBlockStillApplies(el, blocked) {
+    const handle = el?.dataset?.jevlensLocalBlock;
+    if (!handle || !el.classList.contains("jevlens-collapsed") || !Array.isArray(blocked)) return false;
+    return blocked.some(item => String(item).toLowerCase() === handle.toLowerCase());
+  }
+
+  function handleIsBlocked(handle, s) {
+    if (!handle) return false;
+    const blocked = (s?.localBlockedHandles || []).map(item => String(item).toLowerCase());
+    return blocked.includes(String(handle).toLowerCase());
   }
 
   // text() is also called on a [dir=auto] node directly. display:none on a wrapper hides that
@@ -533,10 +559,11 @@
 
   function removeOwnAnalysis(el) {
     cardMounts.delete(el);
-    const id = el.dataset.jevlensPost;
-    if (!id) return;
+    // A copied body can carry another card's owner id. Any analysis row whose nearest card
+    // is this one belongs to this cleanup. A row inside a nested card has that card as its
+    // nearest post, so the outer card leaves it alone.
     for (const node of [...el.querySelectorAll('.jevlens-analysis[data-owner="jevlens"]')]) {
-      if (node.dataset.jevlensOwner === id && node.closest("[data-jevlens-post]") === el) node.remove();
+      if (node.closest("[data-jevlens-post]") === el) node.remove();
     }
   }
 
@@ -674,8 +701,9 @@
       const block = document.createElement("button");
       block.textContent = `本機封鎖 ${handle}`;
       block.onclick = async () => {
+        // Leave the card in the feed. The blocklist change collapses it, and disabling
+        // JevLens has to be able to show the same element again.
         await send({ type: "LOCAL_BLOCK", handle });
-        el.remove();
       };
       reveal.appendChild(block);
     }
@@ -693,6 +721,7 @@
     el.classList.remove("jevlens-collapsed");
     el.querySelectorAll(":scope > .jevlens-reveal").forEach(node => node.remove());
     delete el.dataset.jevlensCollapse;
+    delete el.dataset.jevlensLocalBlock;
   }
 
   function clearPost(el) {
@@ -729,13 +758,8 @@
         return;
       }
 
-      const blocked = (s.localBlockedHandles || []).map(x => x.toLowerCase());
-      if (features.handle && blocked.includes(features.handle.toLowerCase())) {
-        const revealed = el.dataset.jevlensReveal === key;
-        clearPost(el);
-        if (!revealed) collapse(el, `JevLens 本機封鎖：${features.handle}`);
-        // Local block needs no classifier call. A stored reveal stays visible for this post version.
-        el.dataset.jevlensDone = "1";
+      if (handleIsBlocked(features.handle, s)) {
+        applyLocalBlock(el, features, key);
         return;
       }
 
@@ -807,7 +831,19 @@
     collapse(el, reason, handle);
   }
 
-  function enqueue(el, features, ownsNode) {
+  function applyLocalBlock(el, features, key) {
+    const revealed = el.dataset.jevlensReveal === key;
+    clearPost(el);
+    if (!revealed) {
+      collapse(el, `JevLens 本機封鎖：${features.handle}`, features.handle);
+      el.dataset.jevlensLocalBlock = features.handle;
+    }
+    el.dataset.jevlensKey = key;
+    el.dataset.jevlensDone = "1";
+    pendingWork.delete(el);
+  }
+
+  function enqueue(el, features, ownsNode, s) {
     const key = featureKey(features);
     if (!initializedCards.has(el)) {
       // A cloned card can inherit a pending row, a completed decision, or a collapse button.
@@ -845,6 +881,12 @@
     }
     if (el.dataset.jevlensKey === key && ["1", "error"].includes(el.dataset.jevlensDone)) return;
     if (el.dataset.jevlensKey === key && pendingWork.has(el)) return;
+    // A local block is decided from settings, before this card takes a classifier slot.
+    // Otherwise a full queue leaves the post visible until some other reply finishes.
+    if (handleIsBlocked(features.handle, s)) {
+      applyLocalBlock(el, features, key);
+      return;
+    }
 
     const old = ownAnalysis(el);
     if (old && el.dataset.jevlensKey !== key) old.remove();
@@ -882,7 +924,7 @@
         continue;
       }
       stats.discovered++;
-      enqueue(el, features, ownsNode);
+      enqueue(el, features, ownsNode, s);
     }
     updateHud(stats.discovered ? "" : "等待可分析貼文…");
   }

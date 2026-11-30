@@ -130,6 +130,7 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
       if (node?.getAttribute?.("data-no-computed") != null) return {};
       let display = "";
       let visibility = "";
+      let contentVisibility = "";
       let specifiedVisibility = false;
       for (const decl of style.split(";")) {
         const splitAt = decl.indexOf(":");
@@ -140,7 +141,7 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
         else if (prop === "visibility") {
           visibility = value;
           specifiedVisibility = true;
-        }
+        } else if (prop === "content-visibility") contentVisibility = value;
       }
       if (!specifiedVisibility) {
         for (let current = node?.parentElement; current; current = current.parentElement) {
@@ -161,14 +162,14 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
       }
       // A site stylesheet, not an inline style. It stays hidden when JevLens suspends its own rule.
       if (node?.classList?.contains("site-hidden")) {
-        return { display: "none", visibility: visibility || "visible" };
+        return { display: "none", visibility: visibility || "visible", contentVisibility };
       }
       const inlineDisplay = display;
       let resolved = inlineDisplay || "block";
       const suspended = root.classList.contains("jevlens-suspend-collapse");
       if (!inlineDisplay && !suspended && node?.parentElement?.classList?.contains("jevlens-collapsed")
         && !node?.classList?.contains("jevlens-reveal")) resolved = "none";
-      return { display: resolved, visibility: visibility || "visible" };
+      return { display: resolved, visibility: visibility || "visible", contentVisibility };
     },
     location: { hostname: platform === "threads" ? "threads.com" : "x.com", href: `https://${platform === "threads" ? "threads.com" : "x.com"}/home` },
     chrome: {
@@ -176,6 +177,13 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
         if (message.type === "GET_SETTINGS") {
           if (deferSettings) pendingSettings.push({ callback, settings: { ...current } });
           else callback({ ok: true, settings: { ...current } });
+        } else if (message.type === "LOCAL_BLOCK") {
+          const handle = String(message.handle || "");
+          const next = [...new Set([...(current.localBlockedHandles || []), handle].filter(Boolean))];
+          const changes = { localBlockedHandles: { oldValue: current.localBlockedHandles, newValue: next } };
+          current = { ...current, localBlockedHandles: next };
+          callback({ ok: true, handles: next });
+          onChanged?.(changes, "sync");
         } else {
           assert.equal(message.type, "CLASSIFY");
           messages.push({ ...message, callback });
@@ -246,6 +254,37 @@ test("disabling releases locally blocked posts without classifying", async () =>
   f.change({ enabled: false });
   await f.scan();
   assertReleased(f.posts[0]);
+});
+
+test("blocking from the reveal button stays in the feed when JevLens is disabled", async () => {
+  const f = fixture();
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  const post = f.posts[0];
+  const block = [...post.querySelectorAll("button")].find(button => button.textContent.startsWith("本機封鎖"));
+  assert.ok(block);
+  await block.onclick();
+  assert.equal(post.isConnected, true);
+  await f.scan();
+  assert.equal(post.isConnected, true);
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  assert.equal(f.messages.length, 1);
+  f.change({ enabled: false });
+  await f.scan();
+  assert.equal(post.isConnected, true);
+  assertReleased(post);
+});
+
+test("an unrelated settings change keeps a local block collapsed while classifiers are busy", async () => {
+  const f = fixture({ count: 5, settings: { localBlockedHandles: ["@user0"] } });
+  await f.scan();
+  assert.equal(f.posts[0].classList.contains("jevlens-collapsed"), true);
+  assert.equal(f.messages.length, 4);
+  f.change({ showPolitical: false });
+  await f.scan();
+  assert.equal(f.posts[0].classList.contains("jevlens-collapsed"), true);
+  assert.equal(f.messages.length, 4);
 });
 
 test("late classifications cannot restore filtering or replace the disabled HUD", async () => {
@@ -793,6 +832,18 @@ test("a replaced collapsed body keeps a reveal button when reclassification fail
   assert.equal(post.classList.contains("jevlens-collapsed"), false);
 });
 
+test("content-visibility:hidden text is not sent to the classifier", async () => {
+  const f = fixture();
+  const tweet = f.posts[0].querySelector('[data-testid="tweetText"]');
+  tweet.textContent = "Visible caption";
+  tweet.append(element("div", { style: "content-visibility: hidden" }, "skipped hidden block text"));
+  await f.scan();
+  assert.equal(f.messages.length, 1);
+  const payload = JSON.stringify(f.messages[0]);
+  assert.match(f.messages[0].features.text, /Visible caption/);
+  assert.equal(payload.includes("skipped hidden block text"), false);
+});
+
 test("hidden text is not sent to the classifier", async () => {
   const f = fixture();
   const post = f.posts[0];
@@ -904,6 +955,27 @@ test("a clone of a pending card receives independent work", async () => {
   f.reply(1, 0);
   await settle();
   assert.equal(clone.dataset.jevlensDone, "1");
+});
+
+test("disabling removes a copied analysis row that carries another card's owner id", async () => {
+  const f = fixture({ count: 2 });
+  await f.scan();
+  f.reply(0, 0.95);
+  f.reply(1, 0.1);
+  await settle();
+  const source = f.posts[0];
+  const target = f.posts[1];
+  const copied = cloneCard(source.querySelector('[data-testid="tweetText"]').parentElement);
+  assert.equal(copied.querySelector(".jevlens-analysis").dataset.jevlensOwner, source.dataset.jevlensPost);
+  target.replaceChildren(copied);
+  await f.rescan();
+  const pending = f.messages.length - 1;
+  f.reply(pending, 0.1);
+  await settle();
+  f.change({ enabled: false });
+  await f.scan();
+  assert.equal(target.querySelectorAll(".jevlens-analysis").length, 0);
+  assert.equal(source.querySelectorAll(".jevlens-analysis").length, 0);
 });
 
 test("an already analyzed clone does not inherit the original decision", async () => {
