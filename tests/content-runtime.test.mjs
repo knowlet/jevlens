@@ -100,6 +100,8 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
   let onChanged;
   let onMutation;
   let nextTimer;
+  let settingsFailures = 0;
+  let settingsReads = 0;
   const messages = [];
   const pendingSettings = [];
   const root = element("html");
@@ -175,7 +177,11 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
     chrome: {
       runtime: { sendMessage(message, callback) {
         if (message.type === "GET_SETTINGS") {
-          if (deferSettings) pendingSettings.push({ callback, settings: { ...current } });
+          settingsReads++;
+          if (settingsFailures > 0) {
+            settingsFailures--;
+            callback({ ok: false, error: "settings unavailable" });
+          } else if (deferSettings) pendingSettings.push({ callback, settings: { ...current } });
           else callback({ ok: true, settings: { ...current } });
         } else if (message.type === "LOCAL_BLOCK") {
           const handle = String(message.handle || "");
@@ -210,7 +216,9 @@ function fixture({ count = 1, settings = {}, deferSettings = false, platform = "
     },
     reply(index, risk = 0.9) {
       messages[index].callback({ ok: true, result: { source: "jev_direct", risk: { spam: risk }, labels: {} } });
-    }
+    },
+    failNextSettings(count = 1) { settingsFailures = count; },
+    get settingsReads() { return settingsReads; }
   };
 }
 
@@ -245,6 +253,40 @@ for (const mode of ["collapse", "dim"]) {
     assert.equal(f.posts[0].classList.contains("jevlens-dim"), false);
   });
 }
+
+test("a failed settings refresh keeps a local block and retries", async () => {
+  const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
+  await f.scan();
+  const post = f.posts[0];
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  f.failNextSettings();
+  f.change({ threshold: 0.5 });
+  await f.scan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  assert.notEqual(f.status.textContent, "已停用");
+  const reads = f.settingsReads;
+  await f.rescan();
+  await f.rescan();
+  await f.rescan();
+  assert.ok(f.settingsReads > reads);
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  assert.notEqual(f.status.textContent, "已停用");
+  assert.equal(f.messages.length, 0);
+});
+
+test("a rewritten class name does not leave a blocked card open", async () => {
+  const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
+  const post = f.posts[0];
+  await f.scan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  post.className = "";
+  await f.rescan();
+  await f.rescan();
+  await f.rescan();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  assert.equal(post.dataset.jevlensReveal, undefined);
+  assert.equal(f.messages.length, 0);
+});
 
 test("disabling releases locally blocked posts without classifying", async () => {
   const f = fixture({ settings: { localBlockedHandles: ["@user0"] } });
@@ -936,6 +978,48 @@ test("content-visibility:hidden text is not sent to the classifier", async () =>
   const payload = JSON.stringify(f.messages[0]);
   assert.match(f.messages[0].features.text, /Visible caption/);
   assert.equal(payload.includes("skipped hidden block text"), false);
+});
+
+test("a fresh article drops a copied high-risk badge", async () => {
+  const f = fixture();
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  const source = f.posts[0];
+  const fresh = element("article", { "data-testid": "tweet" });
+  const column = cloneCard(source.querySelector('[data-testid="tweetText"]').parentElement);
+  column.querySelector('[data-testid="tweetText"]').textContent = "A different caption for the fresh card";
+  fresh.append(column);
+  f.attach(fresh);
+  await f.rescan();
+  f.reply(f.messages.length - 1, 0.1);
+  await settle();
+  await f.rescan();
+  const rows = fresh.querySelectorAll(".jevlens-analysis");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].dataset.state, "low");
+  assert.equal(rows[0].dataset.jevlensOwner, fresh.dataset.jevlensPost);
+});
+
+test("a hidden tweetText before the caption does not hide the caption", async () => {
+  const f = fixture();
+  const post = f.posts[0];
+  const column = post.querySelector('[data-testid="tweetText"]').parentElement;
+  const hidden = element("div", { "data-testid": "tweetText", style: "display: none" }, "hidden earlier caption that must not be classified");
+  const visible = element("div", { "data-testid": "tweetText" }, "Visible caption that should be classified");
+  column.replaceChildren(
+    element("span", { "data-testid": "User-Name" }, "@user0"),
+    hidden,
+    visible
+  );
+  await f.scan();
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].features.text, /Visible caption that should be classified/);
+  assert.equal(f.messages[0].features.text.includes("hidden earlier caption"), false);
+  assert.equal(f.messages[0].features.textNode, undefined);
+  const row = post.querySelector(".jevlens-analysis");
+  assert.equal(hidden.contains(row), false);
+  assert.equal(row.nextSibling, visible);
 });
 
 test("hidden text is not sent to the classifier", async () => {

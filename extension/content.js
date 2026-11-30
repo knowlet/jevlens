@@ -4,6 +4,8 @@
   const S = globalThis.JevLensSignals;
 
   let settingsCache = null;
+  // The last successful read. A failed refresh must not replace it with {}.
+  let retainedSettings = null;
   let settingsGeneration = 0;
   let postSerial = 0;
   const queue = [];
@@ -38,8 +40,14 @@
     const generation = settingsGeneration;
     const r = await send({ type: "GET_SETTINGS" });
     if (generation !== settingsGeneration) return settings();
-    settingsCache = r?.settings || {};
-    return settingsCache;
+    if (r?.ok && r.settings) {
+      settingsCache = r.settings;
+      retainedSettings = r.settings;
+      return settingsCache;
+    }
+    // Leave the cache empty so the next scan reads again. This pass keeps the
+    // last confirmed settings instead of treating the failure as disabled.
+    return retainedSettings;
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -413,7 +421,15 @@
 
   function extractX(article, ownsNode) {
     const first = selector => [...article.querySelectorAll(selector)].find(ownsNode);
-    const tweet = first('[data-testid="tweetText"]');
+    // The first tweetText can be a hidden node. Its text is empty, and stopping there
+    // skips the visible caption. A short visible caption is still the caption: falling
+    // through to the whole article would classify the card the length check meant to skip.
+    // The chosen element is what the row mounts against.
+    const tweets = [...article.querySelectorAll('[data-testid="tweetText"]')].filter(ownsNode);
+    const tweet = tweets.find(node => cardText(node, ownsNode).length >= 2)
+      || tweets.find(node => cardText(node, ownsNode).length > 0)
+      || tweets[0]
+      || null;
     const userName = first('[data-testid="User-Name"]');
     const link = first('a[href*="/status/"]');
     return {
@@ -424,7 +440,8 @@
       // A /status/ page can contain both the root post and replies, so URL alone is not a reply signal.
       isReply: explicitReplySignal(article, ownsNode),
       postUrl: rawHref(link),
-      images: extractMedia(article, ownsNode)
+      images: extractMedia(article, ownsNode),
+      textNode: tweet || null
     };
   }
 
@@ -584,6 +601,8 @@
     // Mount inside the column that owns the post body. Prepending to the card itself can land the
     // row next to the avatar column, which pushes the post sideways and breaks the feed layout.
     mount.dataset.mount = S.mountInto(el, mount, platform, features, ownsNode);
+    // The node is only for placement. It must not travel in the classifier payload.
+    delete features.textNode;
     cardMounts.set(el, mount);
     return mount;
   }
@@ -755,7 +774,8 @@
 
       const s = await settings();
       if (!isCurrent()) return;
-      if (!s.enabled) {
+      if (!s) return;
+      if (s.enabled === false) {
         clearPost(el);
         return;
       }
@@ -766,6 +786,7 @@
       }
 
       setPending(mount);
+      delete features.textNode;
       const reply = await send({ type: "CLASSIFY", kind: "social", features });
 
       if (!isCurrent()) return;
@@ -850,7 +871,10 @@
     const key = featureKey(features);
     if (!initializedCards.has(el)) {
       // A cloned card can inherit a pending row, a completed decision, or a collapse button.
-      // Remove only the clone's own analysis before assigning it a new post identity.
+      // The ownership marker has to exist before that cleanup, or a copied row is not
+      // inside "this card" yet and survives next to the new badge. Nested cards already
+      // carry their own marker, so their rows stay with them.
+      postId(el);
       retireCard(el);
       initializedCards.add(el);
     }
@@ -884,6 +908,14 @@
     if (el.dataset.jevlensKey === key && el.classList.contains("jevlens-collapsed") && !revealIsLive(el)) {
       restoreCollapseBanner(el, features.handle);
     }
+    // A completed local block is not finished while the collapse is gone and the reader
+    // did not reveal it. The site can replace className and wipe jevlens-collapsed.
+    if (el.dataset.jevlensKey === key && el.dataset.jevlensDone === "1" && handleIsBlocked(features.handle, s)) {
+      const revealed = el.dataset.jevlensReveal === key;
+      const holding = el.classList.contains("jevlens-collapsed") && revealIsLive(el);
+      if (!revealed && !holding) applyLocalBlock(el, features, key);
+      return;
+    }
     if (el.dataset.jevlensKey === key && ["1", "error"].includes(el.dataset.jevlensDone)) return;
     if (el.dataset.jevlensKey === key && pendingWork.has(el)) return;
     // A local block is decided from settings, before this card takes a classifier slot.
@@ -913,11 +945,13 @@
     const generation = settingsGeneration;
     const s = await settings();
     if (generation !== settingsGeneration) return;
-    if (!s.enabled) {
+    // Only an explicit enabled:false clears the feed. A missing or failed read is not that.
+    if (s?.enabled === false) {
       visitPosts(clearPost);
       updateHud("已停用");
       return;
     }
+    if (!s) return;
 
     const targets = targetElements();
     stats.discovered = 0;

@@ -211,7 +211,11 @@
 
   function postTextNode(el, platform, features, ownsNode = () => true) {
     if (!el) return null;
-    if (platform === "x") return [...el.querySelectorAll('[data-testid="tweetText"]')].find(ownsNode) || null;
+    if (platform === "x") {
+      const chosen = features?.textNode;
+      if (chosen && el.contains?.(chosen) && ownsNode(chosen)) return chosen;
+      return [...el.querySelectorAll('[data-testid="tweetText"]')].find(node => ownsNode(node) && textOf(node).length >= 2) || null;
+    }
 
     const wanted = (features?.text || "").trim();
     const blocks = [...el.querySelectorAll('[dir="auto"]')]
