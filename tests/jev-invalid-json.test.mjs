@@ -7,6 +7,13 @@ import { webcrypto } from "node:crypto";
 await import("../extension/lib/jev.js");
 const J = globalThis.JevLensJev;
 const options = { apiKey: "synthetic-key", kind: "social", features: { text: "fixture" } };
+const INVALID_JSON = "TypeSafe returned invalid JSON";
+const PREVIOUS_CLASSIFIER_SCHEMA = "2026-09-social-v4-image";
+
+function invalidJson(error) {
+  assert.equal(error.message, INVALID_JSON);
+  return true;
+}
 
 for (const kind of ["social", "article"]) {
   for (const raw of ["<html>temporary gateway page</html>", '{"answers":', ""]) {
@@ -15,7 +22,7 @@ for (const kind of ["social", "article"]) {
       await assert.rejects(J.evaluate({ ...options, kind, retries: 2, fetchImpl: async () => {
         calls++;
         return new Response(raw, { status: 200 });
-      } }), /TypeSafe returned invalid JSON/);
+      } }), invalidJson);
       assert.equal(calls, 1, "invalid successful payload is not automatically retried");
     });
   }
@@ -26,7 +33,14 @@ test("non-JSON authentication errors retain status diagnostics and do not retry"
   await assert.rejects(J.evaluate({ ...options, fetchImpl: async () => {
     calls++;
     return new Response("unauthorized", { status: 401 });
-  } }), error => error.status === 401 && /TypeSafe HTTP 401/.test(error.message));
+  } }), error => {
+    assert.equal(error.status, 401);
+    const prefix = "TypeSafe HTTP 401: ";
+    assert.equal(error.message.startsWith(prefix), true);
+    const payload = JSON.parse(error.message.slice(prefix.length));
+    assert.equal(payload.raw, "unauthorized");
+    return true;
+  });
   assert.equal(calls, 1);
 });
 
@@ -72,13 +86,93 @@ for (const fallbackToLocal of [false, true]) {
     if (fallbackToLocal) {
       assert.equal(response.ok, true);
       assert.equal(response.result.source, "local_fallback");
-      assert.match(response.result.fallback_reason, /TypeSafe returned invalid JSON/);
+      assert.equal(response.result.fallback_reason, INVALID_JSON);
       assert.equal(Object.values(saved)[0].value.source, "local_fallback");
+      assert.equal(Object.values(saved)[0].value.fallback_reason, INVALID_JSON);
     } else {
       assert.equal(response.ok, false);
-      assert.match(response.error, /TypeSafe returned invalid JSON/);
+      assert.equal(response.error, INVALID_JSON);
       assert.deepEqual(saved, {});
     }
     assert.ok(!JSON.stringify(response).includes("synthetic private content"));
   });
 }
+
+// Same fields and order as classify() in extension/background.js.
+async function classifierCacheKey(schema) {
+  const bytes = new TextEncoder().encode(JSON.stringify({
+    kind: "social",
+    features: { text: "fixture" },
+    imageAnalysisEnabled: false,
+    provider: "jev_direct",
+    model: J.MODEL,
+    schema
+  }));
+  const digest = await webcrypto.subtle.digest("SHA-256", bytes);
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+  return "cache:" + hex;
+}
+
+test("a jev_direct entry cached under the previous schema is re-evaluated", async () => {
+  const backgroundSource = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const schema = backgroundSource.match(/const CLASSIFIER_SCHEMA = "([^"]+)"/)[1];
+  const oldKey = await classifierCacheKey(PREVIOUS_CLASSIFIER_SCHEMA);
+  const currentKey = await classifierCacheKey(schema);
+
+  const stale = {
+    at: Date.now(),
+    value: {
+      source: "jev_direct",
+      kind: "social",
+      labels: { spam: "unclear" },
+      risk: { spam: 0 },
+      marker: "stale-html-200"
+    }
+  };
+  let calls = 0;
+  const requested = [];
+  const saved = {};
+  let listener;
+  const context = vm.createContext({
+    TextEncoder, AbortController, setTimeout, clearTimeout, crypto: webcrypto,
+    fetch: async () => {
+      calls++;
+      return new Response(JSON.stringify({
+        answers: { spam: { choice: "likely", probabilities: { likely: 0.9, possible: 0.1 } } }
+      }), { status: 200 });
+    },
+    importScripts() {},
+    JevLensHeuristics: { social: () => ({ kind: "social", labels: {}, risk: {} }) },
+    chrome: {
+      storage: {
+        sync: { get: async defaults => ({ ...defaults, fallbackToLocal: false, imageAnalysisEnabled: false }) },
+        local: {
+          get: async key => {
+            if (key && typeof key === "object") return { typesafeApiKey: "synthetic-key" };
+            requested.push(key);
+            if (key === oldKey) return { [oldKey]: structuredClone(stale) };
+            return {};
+          },
+          set: async values => Object.assign(saved, structuredClone(values))
+        }
+      },
+      runtime: { onMessage: { addListener(fn) { listener = fn; } } }
+    }
+  });
+  vm.runInContext(fs.readFileSync(new URL("../extension/lib/jev.js", import.meta.url), "utf8"), context);
+  vm.runInContext(backgroundSource, context);
+  const response = await new Promise(resolve => listener(
+    { type: "CLASSIFY", kind: "social", features: { text: "fixture" } }, {}, resolve
+  ));
+  assert.deepEqual(requested, [currentKey]);
+  assert.equal(calls, 1);
+  assert.equal(response.ok, true);
+  assert.equal(response.result.source, "jev_direct");
+  assert.equal(response.result.labels.spam, "likely");
+  assert.ok(Math.abs(response.result.risk.spam - 0.95) < 1e-12);
+  assert.equal(response.result.cached, undefined);
+  assert.equal(response.result.marker, undefined);
+  assert.deepEqual(Object.keys(saved), [currentKey]);
+  assert.notEqual(schema, PREVIOUS_CLASSIFIER_SCHEMA);
+  assert.notEqual(currentKey, oldKey);
+});
