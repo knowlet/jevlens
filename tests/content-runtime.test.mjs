@@ -709,6 +709,24 @@ test("a block following inline text keeps the word break", async () => {
   assert.equal(f.messages[0].features.text.includes("Buynow"), false);
 });
 
+test("computed display, not the tag name, decides a word break", async () => {
+  const block = fixture();
+  const blockTweet = block.posts[0].querySelector('[data-testid="tweetText"]');
+  blockTweet.textContent = "Buy";
+  blockTweet.append(element("span", { style: "display:block" }, "now"));
+  await block.scan();
+  assert.match(block.messages[0].features.text, /Buy now/);
+  assert.equal(block.messages[0].features.text.includes("Buynow"), false);
+
+  const inline = fixture();
+  const inlineTweet = inline.posts[0].querySelector('[data-testid="tweetText"]');
+  inlineTweet.textContent = "Buy";
+  inlineTweet.append(element("div", { style: "display:inline" }, "now"));
+  await inline.scan();
+  assert.equal(inline.messages[0].features.text.includes("Buy now"), false);
+  assert.match(inline.messages[0].features.text, /Buynow/);
+});
+
 test("a classifier error after a settings change does not trap a collapsed card", async () => {
   const f = fixture();
   await f.scan();
@@ -746,6 +764,33 @@ test("a replaced local-block body gets its reveal button back", async () => {
   show.onclick();
   assert.equal(post.classList.contains("jevlens-collapsed"), false);
   assert.equal(f.messages.length, 0);
+});
+
+test("a replaced collapsed body keeps a reveal button when reclassification fails", async () => {
+  const f = fixture();
+  const post = f.posts[0];
+  await f.scan();
+  f.reply(0, 0.95);
+  await settle();
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  const column = element("div");
+  column.append(element("span", { "data-testid": "User-Name" }, "@user0"));
+  column.append(element("div", { "data-testid": "tweetText" }, "Synthetic post 0"));
+  post.replaceChildren(column);
+  assert.equal(post.querySelector(".jevlens-reveal"), null);
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  await f.rescan();
+  assert.equal(f.messages.length, 2);
+  f.messages[1].callback({ ok: false, error: "classifier failed" });
+  await settle();
+  assert.equal(post.dataset.jevlensDone, "error");
+  assert.equal(post.classList.contains("jevlens-collapsed"), true);
+  await f.rescan();
+  assert.equal(f.messages.length, 2);
+  const show = post.querySelector(":scope > .jevlens-reveal")?.querySelector("button");
+  assert.equal(typeof show?.onclick, "function");
+  show.onclick();
+  assert.equal(post.classList.contains("jevlens-collapsed"), false);
 });
 
 test("hidden text is not sent to the classifier", async () => {

@@ -236,15 +236,32 @@
         if (!visibilityHides(node)) chunks.push("\n");
         return;
       }
-      // A block that follows inline text is a line break in the browser. Mark both sides
-      // so "Buy<div>now</div>" does not become "Buynow".
-      const block = blocks.has(tag);
+      // A block box is a line break even when the tag is a span, and an inline box is not
+      // a break even when the tag is a div. Computed display is the used value; the tag
+      // list is only the fallback when the browser cannot provide it.
+      const block = isBlockBoundary(node, tag, blocks);
       if (block) chunks.push("\n");
       for (const child of node.childNodes || []) walk(child);
       if (block) chunks.push("\n");
     };
     walk(el);
     return chunks.join("").replace(/\s+/g, " ").trim();
+  }
+
+  function usedDisplay(node) {
+    try {
+      const style = globalThis.getComputedStyle?.(node);
+      return String(style?.display || "").trim().toLowerCase().split(/\s+/)[0] || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function isBlockBoundary(node, tag, blocks) {
+    const display = usedDisplay(node);
+    if (!display) return blocks.has(tag);
+    if (display === "none" || display === "contents") return false;
+    return !display.startsWith("inline");
   }
 
   function simpleHash(value) {
@@ -781,6 +798,15 @@
     return false;
   }
 
+  function restoreCollapseBanner(el, handle) {
+    if (!el.classList.contains("jevlens-collapsed") || revealIsLive(el)) return;
+    const reason = el.dataset.jevlensCollapse || "";
+    el.classList.remove("jevlens-collapsed");
+    el.querySelectorAll(":scope > .jevlens-reveal").forEach(node => node.remove());
+    delete el.dataset.jevlensCollapse;
+    collapse(el, reason, handle);
+  }
+
   function enqueue(el, features, ownsNode) {
     const key = featureKey(features);
     if (!initializedCards.has(el)) {
@@ -797,6 +823,9 @@
       pendingWork.delete(el);
       // Preserve the accepted dim/collapse and a working reveal on the
       // same post until a new decision succeeds. Key changes still clear it.
+      // Put the banner back before completion is cleared: a failed reclassification
+      // marks the card done as "error", and later scans then skip it.
+      if (el.dataset.jevlensKey === key) restoreCollapseBanner(el, features.handle);
       removeOwnAnalysis(el);
       el.dataset.jevlensDone = "0";
     }
@@ -810,13 +839,9 @@
     // 顯示 click cannot mark an unblocked card finished.
     if (el.dataset.jevlensKey === key && el.dataset.jevlensDone === "1"
       && el.classList.contains("jevlens-collapsed") && !revealIsLive(el)) {
-      // The site replaced the card body and took the banner with it. The collapse class
-      // would otherwise stay, with no working 顯示 button, because this key is already settled.
-      const reason = el.dataset.jevlensCollapse || "";
-      el.classList.remove("jevlens-collapsed");
-      el.querySelectorAll(":scope > .jevlens-reveal").forEach(node => node.remove());
-      delete el.dataset.jevlensCollapse;
-      collapse(el, reason, features.handle);
+      // A local block has no analysis row, so the missing-row path above does not run.
+      // The site can still remove the banner while the collapse class stays.
+      restoreCollapseBanner(el, features.handle);
     }
     if (el.dataset.jevlensKey === key && ["1", "error"].includes(el.dataset.jevlensDone)) return;
     if (el.dataset.jevlensKey === key && pendingWork.has(el)) return;
