@@ -160,13 +160,14 @@ async function classify(kind, features) {
   const fallbackKey = "cache:fallback:" + digest;
   const maxAge = Math.max(0, settings.cacheHours) * 3600_000;
   const fallbackTtl = Math.min(maxAge, FALLBACK_CACHE_MS);
-  const cached = (await chrome.storage.local.get(jevKey))[jevKey];
+  const stored = await chrome.storage.local.get([jevKey, fallbackKey]);
+  const cached = stored[jevKey];
   if (cached && cached.value?.source === "jev_direct" && isFresh(cached, maxAge)) {
     return { ...cached.value, cached: true };
   }
   // A configured key must get another Jev attempt, and disabling fallback must take effect
   // immediately. Only a no-key request with fallback enabled can reuse a local result.
-  const fallbackCached = (await chrome.storage.local.get(fallbackKey))[fallbackKey];
+  const fallbackCached = stored[fallbackKey];
   const fallbackFresh = fallbackCached?.value?.source === "local_fallback" && isFresh(fallbackCached, fallbackTtl);
   if (!apiKey && settings.fallbackToLocal && fallbackFresh) {
     return { ...fallbackCached.value, cached: true };

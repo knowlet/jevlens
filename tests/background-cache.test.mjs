@@ -21,6 +21,7 @@ function background({ apiKey = "", fallbackToLocal = true, cacheHours = 24, fail
     async get(keys) {
       if (keys == null) return { ...data };
       if (typeof keys === "string") return { [keys]: data[keys] };
+      if (Array.isArray(keys)) return Object.fromEntries(keys.map(key => [key, data[key]]));
       return { ...keys, ...data };
     },
     async set(values) {

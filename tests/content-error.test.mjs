@@ -341,3 +341,121 @@ test("a classification error releases an earlier collapse before showing the err
   assert.equal(tweet.textContent, "synthetic collapsed post");
   assert.deepEqual(seen, ["GET_SETTINGS", "CLASSIFY"]);
 });
+
+test("a blocked author stays collapsed when the in-flight classification fails", async () => {
+  const document = createDocument();
+  const article = document.createElement("article");
+  article.attributes["data-testid"] = "tweet";
+  article.className = "jevlens-collapsed";
+  article.dataset.jevlensCollapse = "JevLens 摺疊：風險 90%";
+  const reveal = document.createElement("div");
+  reveal.className = "jevlens-reveal";
+  reveal.textContent = "JevLens 摺疊：風險 90%";
+  const userName = document.createElement("div");
+  userName.attributes["data-testid"] = "User-Name";
+  const handle = document.createElement("a");
+  handle.attributes.href = "/@blocked";
+  handle.textContent = "@blocked";
+  userName.append(handle);
+  const tweet = document.createElement("div");
+  tweet.attributes["data-testid"] = "tweetText";
+  tweet.textContent = "synthetic collapsed post";
+  article.append(reveal, userName, tweet);
+  document.body.append(article);
+
+  let blockedHandles = [];
+  let classifyCallback = null;
+  let storageListener = null;
+  const timers = new Map();
+  let timerId = 0;
+  const seen = [];
+  const context = vm.createContext({
+    document,
+    location: { hostname: "x.com", href: "https://x.com/home" },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    getComputedStyle: () => ({ display: "block" }),
+    setTimeout(fn) {
+      const id = ++timerId;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 0; },
+    clearInterval() {},
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(message, callback) {
+          seen.push(message?.type);
+          if (message?.type === "GET_SETTINGS") {
+            callback({
+              ok: true,
+              hasApiKey: false,
+              settings: {
+                enabled: true,
+                threshold: 0.68,
+                actionMode: "collapse",
+                fallbackToLocal: false,
+                localBlockedHandles: blockedHandles,
+                imageAnalysisEnabled: false
+              }
+            });
+            return;
+          }
+          if (message?.type === "CLASSIFY") {
+            classifyCallback = callback;
+            return;
+          }
+          callback({ ok: false, error: "unexpected message" });
+        }
+      },
+      storage: {
+        onChanged: {
+          addListener(listener) { storageListener = listener; }
+        }
+      }
+    }
+  });
+  vm.runInContext(signals, context, { filename: "signals.js" });
+  vm.runInContext(content, context, { filename: "content.js" });
+
+  async function settle() {
+    for (let i = 0; i < 8; i++) {
+      const jobs = [...timers.values()];
+      timers.clear();
+      for (const job of jobs) job();
+      for (let step = 0; step < 6; step++) await Promise.resolve();
+    }
+  }
+
+  await settle();
+  assert.equal(typeof classifyCallback, "function");
+  assert.equal(typeof storageListener, "function");
+  assert.equal(article.classList.contains("jevlens-collapsed"), true);
+
+  blockedHandles = ["@blocked"];
+  storageListener({ localBlockedHandles: { newValue: ["@blocked"] } }, "sync");
+  await settle();
+  assert.equal(seen.filter(type => type === "CLASSIFY").length, 1);
+
+  classifyCallback({ ok: false, error: "missing API key" });
+  await settle();
+
+  const detail = JSON.stringify({
+    seen,
+    className: article.className,
+    done: article.dataset.jevlensDone,
+    collapse: article.dataset.jevlensCollapse,
+    text: article.textContent
+  });
+  assert.equal(article.classList.contains("jevlens-collapsed"), true, detail);
+  assert.equal(article.dataset.jevlensCollapse, "JevLens 摺疊：風險 90%");
+  assert.equal(article.querySelector(".jevlens-reveal"), reveal);
+  assert.equal(hiddenByCollapse(tweet), true);
+  assert.equal(article.dataset.jevlensDone === "error", false, detail);
+  assert.doesNotMatch(article.textContent, /分析失敗/);
+  assert.equal(seen.filter(type => type === "CLASSIFY").length, 1);
+});

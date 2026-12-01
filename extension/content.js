@@ -434,6 +434,16 @@
       if (!el.isConnected || el.dataset.jevlensKey !== key) return;
 
       if (!reply?.ok) {
+        const fresh = await settings();
+        if (!el.isConnected || el.dataset.jevlensKey !== key) return;
+        // The blocklist rescan skips this post while it is in flight. Clear that key, then apply
+        // the same block check before an error releases the collapse and sticks as "error".
+        queuedKeys.delete(key);
+        const blocked = (fresh.localBlockedHandles || []).map(x => x.toLowerCase());
+        if (features.handle && blocked.includes(features.handle.toLowerCase())) {
+          collapse(el, `JevLens 本機封鎖：${features.handle}`);
+          return;
+        }
         stats.errors++;
         // The collapsed rule hides every child except the reveal, including this error row.
         releasePostState(el);
