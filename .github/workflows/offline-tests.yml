@@ -3,8 +3,6 @@ name: Offline tests
 on:
   pull_request:
     branches: [master]
-  push:
-    branches: [master, 'fix/cache-fallback-*']
 
 permissions:
   contents: read
