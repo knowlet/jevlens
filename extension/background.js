@@ -6,8 +6,15 @@ const CLASSIFIER_SCHEMA = "2026-11-social-v5-invalid-json";
 
 // A local fallback is not a Jev result. Caching one for the full cache window meant that fixing the
 // API key, waiting out a rate limit, or recovering from a timeout still served stale LOCAL output
-// for hours, so fallbacks expire quickly and never satisfy a direct-Jev lookup.
+// for hours, so fallbacks expire quickly and never satisfy a direct-Jev lookup. The two results use
+// separate slots: a timeout that finishes after a concurrent Jev success must not replace it.
 const FALLBACK_CACHE_MS = 5 * 60 * 1000;
+
+// Reuse only a real age inside the TTL. A backward clock makes age negative, and that is not a hit.
+function isFresh(entry, ttl) {
+  const age = Date.now() - Number(entry?.at);
+  return age >= 0 && age < ttl;
+}
 
 const DEFAULTS = {
   enabled: true,
@@ -143,7 +150,7 @@ async function classify(kind, features) {
   const apiKey = await getApiKey();
   // Cache on raw page features. Image URLs/alt/dimensions are part of the key, while expensive
   // local vision evidence is only generated on a cache miss.
-  const cacheKey = "cache:" + await sha256(JSON.stringify({
+  const digest = await sha256(JSON.stringify({
     kind,
     features,
     imageAnalysisEnabled: !!settings.imageAnalysisEnabled,
@@ -151,12 +158,21 @@ async function classify(kind, features) {
     model: JevLensJev.MODEL,
     schema: CLASSIFIER_SCHEMA
   }));
-  const cached = (await chrome.storage.local.get(cacheKey))[cacheKey];
+  const jevKey = "cache:" + digest;
+  const fallbackKey = "cache:fallback:" + digest;
   const maxAge = Math.max(0, settings.cacheHours) * 3600_000;
-
-  if (cached) {
-    const ttl = cached.value?.source === "jev_direct" ? maxAge : FALLBACK_CACHE_MS;
-    if (Date.now() - cached.at < ttl) return { ...cached.value, cached: true };
+  const fallbackTtl = Math.min(maxAge, FALLBACK_CACHE_MS);
+  const stored = await chrome.storage.local.get([jevKey, fallbackKey]);
+  const cached = stored[jevKey];
+  if (cached && cached.value?.source === "jev_direct" && isFresh(cached, maxAge)) {
+    return { ...cached.value, cached: true };
+  }
+  // A configured key must get another Jev attempt, and disabling fallback must take effect
+  // immediately. Only a no-key request with fallback enabled can reuse a local result.
+  const fallbackCached = stored[fallbackKey];
+  const fallbackFresh = fallbackCached?.value?.source === "local_fallback" && isFresh(fallbackCached, fallbackTtl);
+  if (!apiKey && settings.fallbackToLocal && fallbackFresh) {
+    return { ...fallbackCached.value, cached: true };
   }
 
   const enriched = await enrichFeatures(kind, features, settings);
@@ -174,7 +190,7 @@ async function classify(kind, features) {
   }
 
   if (kind === "social") value.image_evidence = enriched.imageEvidence || null;
-  await writeCache(cacheKey, value);
+  await writeCache(value?.source === "jev_direct" ? jevKey : fallbackKey, value);
   return value;
 }
 
