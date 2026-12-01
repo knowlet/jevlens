@@ -389,16 +389,18 @@
       block.onclick = async () => {
         if (block.disabled) return;
         block.disabled = true;
+        show.disabled = true;
         block.textContent = "封鎖中…";
         try {
           const response = await send({ type: "LOCAL_BLOCK", handle });
           if (response?.ok === true) {
             el.remove();
           } else {
-            block.textContent = "封鎖未儲存，重試";
+            block.textContent = "無法確認封鎖是否儲存，重試";
           }
         } finally {
           block.disabled = false;
+          show.disabled = false;
         }
       };
       reveal.appendChild(block);

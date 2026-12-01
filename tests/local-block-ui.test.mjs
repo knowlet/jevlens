@@ -50,13 +50,25 @@ for (const scenario of ["storage error", "disconnected worker", "no reply payloa
     await click;
     assert.equal(post.removed, false);
     assert.equal(button.disabled, false);
-    assert.match(button.textContent, /重試/);
+    assert.equal(button.textContent, "無法確認封鎖是否儲存，重試");
     const retry = button.onclick();
     calls[1].done({ ok: true });
     await retry;
     assert.equal(post.removed, true);
   });
 }
+
+test("local block disables reveal until the request settles", async () => {
+  const { calls, post, button } = fixture();
+  const show = post.children[0].children[0];
+  assert.equal(show.textContent, "顯示");
+  const pending = button.onclick();
+  assert.equal(show.disabled, true);
+  calls[0].done();
+  await pending;
+  assert.equal(post.removed, false);
+  assert.equal(show.disabled, false);
+});
 
 test("local block disables duplicate clicks until success is acknowledged", async () => {
   const { calls, post, button } = fixture();
