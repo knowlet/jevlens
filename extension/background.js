@@ -1,6 +1,8 @@
 importScripts("lib/heuristics.js", "lib/jev.js");
 
-const CLASSIFIER_SCHEMA = "2026-09-social-v4-image";
+// Bumped from 2026-09-social-v4-image so a malformed HTTP 200 cached as jev_direct
+// before that body was rejected is not served for the rest of its TTL.
+const CLASSIFIER_SCHEMA = "2026-11-social-v5-invalid-json";
 
 // A local fallback is not a Jev result. Caching one for the full cache window meant that fixing the
 // API key, waiting out a rate limit, or recovering from a timeout still served stale LOCAL output
