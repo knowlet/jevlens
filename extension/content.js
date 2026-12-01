@@ -435,6 +435,8 @@
 
       if (!reply?.ok) {
         stats.errors++;
+        // The collapsed rule hides every child except the reveal, including this error row.
+        releasePostState(el);
         renderError(mount, reply?.error || (reply?.disabled ? "JevLens disabled" : "classification failed"));
         el.dataset.jevlensDone = "error";
         return;
@@ -454,6 +456,7 @@
       if (presentation.collapse) collapse(el, `JevLens 摺疊：風險 ${pct(maxRisk)}`, features.handle);
     } catch (err) {
       stats.errors++;
+      if (el?.isConnected) releasePostState(el);
       if (mount?.isConnected) {
         renderError(mount, err?.message || String(err));
         if (el?.isConnected) el.dataset.jevlensDone = "error";
