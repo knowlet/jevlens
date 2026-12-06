@@ -148,10 +148,12 @@ test("a jev_direct entry cached under the previous schema is re-evaluated", asyn
         sync: { get: async defaults => ({ ...defaults, fallbackToLocal: false, imageAnalysisEnabled: false }) },
         local: {
           get: async key => {
-            if (key && typeof key === "object") return { typesafeApiKey: "synthetic-key" };
-            requested.push(key);
-            if (key === oldKey) return { [oldKey]: structuredClone(stale) };
-            return {};
+            if (key && typeof key === "object" && !Array.isArray(key)) {
+              return { typesafeApiKey: "synthetic-key" };
+            }
+            const keys = Array.isArray(key) ? key : [key];
+            requested.push(...keys);
+            return keys.includes(oldKey) ? { [oldKey]: structuredClone(stale) } : {};
           },
           set: async values => Object.assign(saved, structuredClone(values))
         }
@@ -164,7 +166,7 @@ test("a jev_direct entry cached under the previous schema is re-evaluated", asyn
   const response = await new Promise(resolve => listener(
     { type: "CLASSIFY", kind: "social", features: { text: "fixture" } }, {}, resolve
   ));
-  assert.deepEqual(requested, [currentKey]);
+  assert.deepEqual(requested, [currentKey, currentKey.replace("cache:", "cache:fallback:")]);
   assert.equal(calls, 1);
   assert.equal(response.ok, true);
   assert.equal(response.result.source, "jev_direct");
