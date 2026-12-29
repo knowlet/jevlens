@@ -41,7 +41,6 @@
   if (old) old.remove();
 
   const features = extraction();
-  const response = await send({ type: "CLASSIFY", kind: "article", features });
 
   const card = document.createElement("div");
   card.id = "jevlens-article-card";
@@ -56,11 +55,26 @@
   h.textContent = "JevLens 分析";
   card.appendChild(h);
 
+  // Claim the card before the asynchronous request. A newer invocation
+  // replaces it; closing it also invalidates this invocation.
+  const pending = document.createElement("p");
+  pending.textContent = "分析中…";
+  card.appendChild(pending);
+  document.documentElement.appendChild(card);
+
+  let response;
+  try {
+    response = await send({ type: "CLASSIFY", kind: "article", features });
+  } catch (error) {
+    response = { ok: false, error: error?.message || String(error) };
+  }
+  if (document.getElementById("jevlens-article-card") !== card) return;
+  pending.remove();
+
   if (!response?.ok) {
     const p = document.createElement("p");
     p.textContent = response?.disabled ? "JevLens 已停用。" : `分析失敗：${response?.error || "unknown"}`;
     card.appendChild(p);
-    document.documentElement.appendChild(card);
     return;
   }
 
@@ -111,5 +125,4 @@
   note.textContent = "政治標籤是描述性分類，不代表真偽、品質或投票建議；低信心結果應視為不確定。";
   card.appendChild(note);
 
-  document.documentElement.appendChild(card);
 })();
